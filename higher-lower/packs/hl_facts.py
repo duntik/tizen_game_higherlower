@@ -13,13 +13,18 @@ Served by the hub at  /packs/hl_facts.json  as
         "hi_en": "Higher", "lo_en": "Lower", "asof_en": null,
         "items": [{"id": "Q513", "name": "Джомолунгма", "v": 8849, "sub": "Непал",
                    "name_en": "Mount Everest", "sub_en": "Nepal",
-                   "img": "https://commons.wikimedia.org/wiki/Special:FilePath/...?width=640"},
+                   "img": "https://commons.wikimedia.org/wiki/Special:FilePath/...?width=640",
+                   "credit": "Jane Doe · CC BY-SA 4.0"},
                   ...]},
        ...]}
 
 English (BRIEF3): the *_en fields are the English twins, in the same pack. Items keep
 needing a Russian label; name_en / sub_en are added when Wikidata has a clean
 English label, and the game's English mode shows only items that have name_en.
+
+credit: author and licence of the Commons photo ("Jane Doe · CC BY-SA 4.0", or just
+      "Public domain"), from the Commons API after the items are collected; absent when
+      Commons had nothing or did not answer (the game then credits only "Wikimedia Commons").
 
 fmt:  people | km2 | m | km | year            (the game formats the number)
 gap:  pairs are only asked when the two values differ by at least `min` and at
@@ -36,8 +41,10 @@ is simply left out and the bundled one keeps working.
 !!  on the home server and read the per-category log before relying on it.
 """
 
+import html
 import re
 import time
+from urllib.parse import unquote
 
 NAME = "hl_facts"
 TTL_HOURS = 24 * 7
@@ -48,6 +55,12 @@ VERSION = 1
 MIN_ITEMS = 25              # a category with fewer good items is left out
 MAX_ITEMS = 220             # per category, the most notable ones (by sitelink count)
 MIN_CATEGORIES = 4          # fewer than this = something is badly wrong, fail the build
+COMMONS_BATCH = 50          # titles per Commons API request (the API's limit for non-bots)
+COMMONS_URL_MAX = 6000      # ...and never a longer query string than this (long non-Latin file names)
+COMMONS_MAX_FAILS = 3       # this many failed Commons requests in a row = stop asking, ship without credits
+CREDIT_ARTIST_MAX = 40      # author part of a photo credit, cut with an ellipsis
+CREDIT_LICENCE_MAX = 30
+CREDIT_MAX = 80             # the whole "<author> · <licence>" line
 
 # --- SPARQL building blocks -------------------------------------------------
 # Labels are taken straight from rdfs:label in Russian, so an item without a
@@ -309,6 +322,244 @@ def image_url(url):
     return url + ("&" if "?" in url else "?") + "width=640"
 
 
+# --- photo credits (Wikimedia Commons) -------------------------------------
+# Every Commons photo has its own free licence that asks for the author to be named.
+# As soon as each category is collected, build() asks the Commons API for the author and the
+# licence of every distinct file in it and stores "credit": "<author> · <licence>" on the item
+# (just "<licence>" when there is no usable author, e.g. an anonymous public-domain file).
+# Commons being slow or down never fails the pack: items without a credit simply have none,
+# the game then says only "Wikimedia Commons".
+
+_HIDDEN = re.compile(r"<(span|div)\b[^>]*display\s*:\s*none[^>]*>.*?</\1\s*>", re.S | re.I)
+_DROP = re.compile(r"<(script|style)\b.*?</\1\s*>", re.S | re.I)
+_BLOCK_TAG = re.compile(r"<\s*/?\s*(br|p|div|li|ul|ol|tr|td|th|table|tbody|dd|dt|dl)\b[^>]*>", re.I)
+_TAG = re.compile(r"<[^>]*>")
+_UNKNOWN = re.compile(r"^(unknown|anonymous|unknown author|author unknown|unknown photographer|"
+                      r"автор неизвестен|неизвестный автор|неизвестен|\?)$", re.I)
+
+
+def plain_text(text, limit=None):
+    """Commons extmetadata HTML -> one line of plain text, cut to `limit` characters with an ellipsis."""
+    if not isinstance(text, str):
+        return ""
+    t = _DROP.sub(" ", text)
+    t = _HIDDEN.sub(" ", t)
+    t = _BLOCK_TAG.sub(" ", t)
+    t = _TAG.sub("", t)
+    t = _TAG.sub("", html.unescape(t)).replace("<", "").replace(">", "")     # escaped markup (&lt;b&gt;) too
+    t = re.sub(r"[\s\u00a0\u200b\u200e\u200f]+", " ", t).strip()
+    t = re.sub(r"\s+([,.;:!?)\]])", r"\1", t)
+    t = re.sub(r"([(\[])\s+", r"\1", t)
+    t = t.strip(" ,;:-")
+    return cut(t, limit)
+
+
+def cut(t, limit):
+    if limit and len(t) > limit:
+        t = t[:limit - 1].rstrip(" ,;:-·(") + "…"
+    return t
+
+
+# Boilerplate seen in real Commons "Artist" fields (first cloud build, Dec 2026), most common first.
+_NOT_AN_AUTHOR = re.compile(r"^(see (the )?(file history|upload history|upload log|below|above|source|file description|author)\b.*"
+                            r"|file:.*)$", re.I)
+_ASSUMED = re.compile(r"^no machine-readable author provided\.\s*(.+?)\s+assumed\b.*$", re.I)
+_UPLOADER = re.compile(r"^(?:the )?original upload(?:er was| by)\s+(.+)$", re.I)
+_SIGNATURE = re.compile(r"\s*\((?:talk|обсуждение|discussion)(?:\s*·\s*contribs)?\)(\s*\d{1,2}:\d{2},.*?\(UTC\))?", re.I)
+_USER_PREFIX = re.compile(r"\b(?:[a-z]{2,3}:)?(?:User|Участник|Участница):\s*", re.I)
+_SEE_TAIL = re.compile(r"\s*(?:[,;]\s*\(?|\()see\b.*$", re.I)               # "X et al., see File history …", "X (see upload log)"
+_WIKI_ACCOUNT = re.compile(r"\s*\((?:[a-z]{2,3}:)?(?:User|Участник):[^)]*\)", re.I)
+_AT_WIKI = re.compile(r"\s+(?:at|on|of|from)\s+(?:the\s+)?(?:[A-Z][a-z]+\s+Wikipedia|[a-z\-]{2,12}\.wikipedia(?:\.org)?)\b.*$")
+_COMMONSWIKI = re.compile(r"~commonswiki\b", re.I)
+
+
+def clean_artist(t):
+    """Plain-text Artist -> the name to show: Commons boilerplate removed, "" when it names nobody."""
+    t = _WIKI_ACCOUNT.sub("", t)
+    m = _ASSUMED.match(t) or _UPLOADER.match(t)
+    if m:
+        t = m.group(1)
+    t = _SIGNATURE.sub("", t)
+    t = _SEE_TAIL.sub("", t)
+    t = _AT_WIKI.sub("", t)                  # "Sorens at English Wikipedia", "Fred Hsu on en.wikipedia"
+    t = _COMMONSWIKI.sub("", t)
+    t = _USER_PREFIX.sub("", t).strip(" ,;:-")
+    if _NOT_AN_AUTHOR.match(t) or _UNKNOWN.match(t):
+        return ""
+    return t
+
+
+def format_credit(meta):
+    """extmetadata of one file -> "<author> · <licence>", "<licence>", "<author>" or None."""
+    if not isinstance(meta, dict):
+        return None
+
+    def val(key):
+        cell = meta.get(key)
+        return cell.get("value") if isinstance(cell, dict) else None
+    artist = cut(clean_artist(plain_text(val("Artist"))), CREDIT_ARTIST_MAX)
+    licence = plain_text(val("LicenseShortName"), CREDIT_LICENCE_MAX) or plain_text(val("UsageTerms"), CREDIT_LICENCE_MAX)
+    if artist and licence and artist.lower() == licence.lower():
+        artist = ""
+    credit = (artist + " · " + licence) if (artist and licence) else (artist or licence)
+    return credit[:CREDIT_MAX] or None
+
+
+def file_of(url):
+    """https://commons.wikimedia.org/wiki/Special:FilePath/Foo%20bar.jpg?width=640 -> "Foo bar.jpg"."""
+    m = re.search(r"Special:FilePath/([^?#]+)", url or "")
+    if not m:
+        return None
+    name = unquote(m.group(1)).replace("_", " ").strip()
+    return name or None
+
+
+def parse_credits(doc):
+    """A Commons API answer (prop=imageinfo, iiprop=extmetadata; formatversion 1 or 2)
+    -> {"File:<title as asked>": credit}. Normalised and redirected titles are mapped back."""
+    q = doc.get("query") if isinstance(doc, dict) else None
+    if not isinstance(q, dict):
+        return {}
+    pages = q.get("pages") or []
+    if isinstance(pages, dict):
+        pages = list(pages.values())
+    by_title = {}
+    for page in pages:
+        if not isinstance(page, dict) or not isinstance(page.get("title"), str):
+            continue
+        info = page.get("imageinfo")
+        if not isinstance(info, list) or not info or not isinstance(info[0], dict):
+            continue
+        credit = format_credit(info[0].get("extmetadata"))
+        if credit:
+            by_title[page["title"]] = credit
+    alias = {}
+    for key in ("normalized", "redirects"):
+        for pair in q.get(key) or []:
+            if isinstance(pair, dict) and isinstance(pair.get("from"), str) and isinstance(pair.get("to"), str):
+                alias[pair["from"]] = pair["to"]
+    out = dict(by_title)
+    for start in alias:
+        t, hops = start, 0
+        while t in alias and hops < 5:
+            t, hops = alias[t], hops + 1
+        if t in by_title:
+            out[start] = by_title[t]
+    return out
+
+
+class CreditBook(object):
+    """Photo credits for one build. build() asks Commons right after each category is collected
+    (not once at the end), so slow Wikidata queries late in the build cannot use up the build's
+    time budget before any credit was asked for; files already asked about are not asked again.
+    Never raises out of ask(): a failed request costs only its batch, COMMONS_MAX_FAILS failures
+    in a row stop asking for the rest of the build."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.found = {}             # file name -> credit
+        self.asked = set()          # file names Commons answered for (with or without a credit)
+        self.unanswered = set()     # file names whose request failed or was never made
+        self.requests = self.failed = self.fails = self.reused = 0
+        self.stopped = False
+        self.prev = previous_credits(getattr(ctx, "previous", None) or {})
+
+    def ask(self, files):
+        todo = sorted(set(f for f in files if f) - self.asked)
+        batches, cur, size = [], [], 0
+        for f in todo:
+            enc = len(("File:" + f).encode("utf-8")) * 3 + 3       # worst case after URL encoding, plus the "|"
+            if cur and (len(cur) >= COMMONS_BATCH or size + enc > COMMONS_URL_MAX):
+                batches.append(cur)
+                cur, size = [], 0
+            cur.append(f)
+            size += enc
+        if cur:
+            batches.append(cur)
+        for batch in batches:
+            if self.stopped:
+                self.unanswered.update(batch)
+                continue
+            self.requests += 1
+            try:
+                doc = self.ctx.commons_api({"action": "query", "prop": "imageinfo", "iiprop": "extmetadata",
+                                            "iiextmetadatafilter": "Artist|LicenseShortName|UsageTerms",
+                                            "redirects": "1", "titles": "|".join("File:" + f for f in batch)})
+                got = parse_credits(doc)
+                self.fails = 0
+            except Exception as e:                   # Commons down / slow / budget gone: no credits for this batch
+                self.failed += 1
+                self.fails += 1
+                self.unanswered.update(batch)
+                self.ctx.log("photo credits: Commons request failed: %s" % e)
+                if self.fails >= COMMONS_MAX_FAILS:
+                    self.stopped = True
+                    self.ctx.log("photo credits: %d failures in a row, giving up on the rest" % self.fails)
+                continue
+            for f in batch:
+                self.asked.add(f)
+                self.unanswered.discard(f)
+                if ("File:" + f) in got:
+                    self.found[f] = got["File:" + f]
+
+    def apply(self, items):
+        """Put "credit" on every item of `items` that has a photo Commons has an author/licence for
+        (or, when Commons did not answer for it this time, the credit of the same photo in the last good pack)."""
+        items = [it for it in items if "img" in it]
+        try:
+            files = dict((it["img"], file_of(it["img"])) for it in items)
+            self.ask(files.values())
+            for it in items:
+                f = files[it["img"]]
+                credit = self.found.get(f)
+                if not credit and f in self.unanswered and self.prev.get(it["img"]):
+                    credit = self.prev[it["img"]]
+                    self.reused += 1
+                if credit:
+                    it["credit"] = credit
+        except Exception as e:                       # a bug here must not cost the whole pack
+            self.ctx.log("photo credits: skipped: %s" % e)
+            for it in items:
+                it.pop("credit", None)
+
+    def report(self, categories):
+        items = [it for cat in categories for it in cat["items"] if "img" in it]
+        self.ctx.log("photo credits: %d of %d photos (%d files, %d requests, %d failed, %d reused from the previous pack)"
+                     % (sum(1 for it in items if "credit" in it), len(items),
+                        len(set(file_of(it["img"]) for it in items)), self.requests, self.failed, self.reused))
+
+
+def fetch_credits(ctx, files):
+    """{file name: credit} for as many of `files` as Commons answers for, number of requests, failed requests."""
+    book = CreditBook(ctx)
+    book.ask(files)
+    return book.found, book.requests, book.failed
+
+
+def previous_credits(previous):
+    """{img url: credit} from the last good pack (used when Commons does not answer this time)."""
+    out = {}
+    try:
+        for cat in previous.get("categories") or []:
+            for it in cat.get("items") or []:
+                if isinstance(it.get("img"), str) and isinstance(it.get("credit"), str):
+                    out[it["img"]] = it["credit"]
+    except Exception:
+        pass
+    return out
+
+
+def add_credits(ctx, categories, book=None):
+    """Credit the photos of `categories` (one book per build; a new one if none is given) and log the count."""
+    own = book is None
+    book = book or CreditBook(ctx)
+    for cat in categories:
+        book.apply(cat["items"])
+    if own:
+        book.report(categories)
+    return book
+
+
 def collect(spec, rows):
     """Rows of one category -> clean items, most notable first."""
     lo, hi = spec["range"]
@@ -368,6 +619,7 @@ def collect(spec, rows):
 
 def build(ctx):
     categories = []
+    credits = CreditBook(ctx)
     for spec in CATEGORIES:
         rows, failed = [], 0
         for query in spec["queries"]:
@@ -384,9 +636,11 @@ def build(ctx):
             continue
         cat = dict((k, spec[k]) for k in META_KEYS)
         cat["items"] = items
+        add_credits(ctx, [cat], credits)             # now, while the build's time budget still has room
         categories.append(cat)
     if len(categories) < MIN_CATEGORIES:
         raise RuntimeError("only %d of %d categories could be built" % (len(categories), len(CATEGORIES)))
+    credits.report(categories)
     return {"version": VERSION, "built": time.strftime("%Y-%m-%d", time.gmtime()),
             "source": "wikidata", "categories": categories}
 
@@ -461,7 +715,13 @@ def validate(data):
                 problems.append("bad sub: " + who)
             if "img" in it and not str(it["img"]).startswith("https://commons.wikimedia.org/"):
                 problems.append("bad image url: " + who)
-            extra = set(it.keys()) - set(("id", "name", "v", "sub", "img", "name_en", "sub_en"))
+            if "credit" in it:
+                c = it["credit"]
+                if not isinstance(c, str) or not c.strip() or len(c) > CREDIT_MAX or re.search(r"[<>\n]", c):
+                    problems.append("bad photo credit %r: %s" % (c, who))
+                elif "img" not in it:
+                    problems.append("photo credit without a photo: " + who)
+            extra = set(it.keys()) - set(("id", "name", "v", "sub", "img", "credit", "name_en", "sub_en"))
             if extra:
                 problems.append("unexpected fields %s: %s" % (sorted(extra), who))
         # the game needs fair pairs: at least half of the items must have a partner
